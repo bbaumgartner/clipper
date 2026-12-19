@@ -28,10 +28,12 @@ function draftFromMarks(marks: number[], duration: number): Draft {
 }
 
 export function applyDraftCut(draft: Draft, t: number, duration: number): Draft {
-  const nearestLeft = Math.max(0, ...[0, ...draft.marks].filter((b) => b < t));
+  const nearestLeft = Math.max(0, ...draft.marks.filter((m) => m <= t));
   if (t - nearestLeft < CUT_EPSILON_SEC) return draft;
+  const nearestRight = Math.min(Infinity, ...draft.marks.filter((m) => m > t));
+  if (nearestRight - t < CUT_EPSILON_SEC) return draft;
   if (duration - t < CUT_EPSILON_SEC) return draft;
-  return draftFromMarks([...draft.marks.filter((m) => m <= nearestLeft), t], duration);
+  return draftFromMarks([...draft.marks, t], duration);
 }
 
 export function removeDraftCut(draft: Draft, t: number, duration: number): Draft {
