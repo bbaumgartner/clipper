@@ -226,17 +226,26 @@ export async function extractFilmstrip(
   dir: string,
   onFrame?: (index: number, readyCount: number) => void,
   timeOffset = 0,
-): Promise<void> {
+): Promise<number[]> {
   let ready = 0;
+  const failed: number[] = [];
   for (const i of filmstripExtractOrder(count)) {
     const out = `${dir}/${filmstripFrameFile(i)}`;
     if (!fs.existsSync(out)) {
       const t = timeOffset + filmstripFrameTime(i, count, duration);
-      await extractStill(input, t, out, true);
+      try {
+        await extractStill(input, t, out, true);
+      } catch {
+        // e.g. no video frame at this time; leave an empty slot and keep going
+        fs.rmSync(out, { force: true });
+        failed.push(i);
+        continue;
+      }
     }
     ready += 1;
     onFrame?.(i, ready);
   }
+  return failed;
 }
 
 export async function cutCopy(

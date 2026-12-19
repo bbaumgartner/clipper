@@ -190,7 +190,9 @@ export function OverlayPlayer(props: {
           : await api.filmstripClip(item.stripId);
       if (stop) return;
       setStrip(next);
-      if (next.count > 0 && next.readyCount >= next.count) {
+      const complete = next.count > 0 && next.readyCount >= next.count;
+      const settled = !next.building && next.readyCount + next.failedCount >= next.count;
+      if (complete || settled) {
         window.clearInterval(timer);
       }
     };

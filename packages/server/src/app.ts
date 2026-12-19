@@ -61,6 +61,8 @@ export class ClipperApp {
   readonly stripsDir: string;
   readonly previewsDir: string;
   private filmstripJobs = new Set<string>();
+  /** Frames the last finished build of a strip could not extract, keyed like filmstripJobs. */
+  private filmstripFailures = new Map<string, { input: string; count: number; failed: Set<number> }>();
   private listThumbJobs = new Set<string>();
   private previewJobs = new Set<string>();
   private previewErrors = new Map<string, string>();
@@ -871,14 +873,28 @@ export class ClipperApp {
       ready: valid && fs.existsSync(path.join(dir, filmstripFrameFile(index))),
     }));
     const readyCount = valid ? frames.reduce((n, f) => n + (f.ready ? 1 : 0), 0) : 0;
-    return { kind, id, duration, count, readyCount, frames };
+    const key = `${kind}:${id}`;
+    const failed = valid ? this.failedStripFrames(kind, id, count) : null;
+    const failedCount = failed
+      ? frames.reduce((n, f) => n + (!f.ready && failed.has(f.index) ? 1 : 0), 0)
+      : 0;
+    const building = this.filmstripJobs.has(key);
+    return { kind, id, duration, count, readyCount, failedCount, building, frames };
+  }
+
+  /** Failures recorded for the strip's current input and frame count, if any. */
+  private failedStripFrames(kind: "source" | "clip", id: string, count: number): Set<number> | null {
+    const record = this.filmstripFailures.get(`${kind}:${id}`);
+    if (!record || record.count !== count) return null;
+    if (record.input !== this.filmstripInput(kind, id)?.input) return null;
+    return record.failed;
   }
 
   ensureFilmstrip(kind: "source" | "clip", id: string): void {
     const key = `${kind}:${id}`;
     if (this.filmstripJobs.has(key)) return;
     const strip = this.getFilmstrip(kind, id);
-    if (strip.readyCount >= strip.count) return;
+    if (strip.readyCount + strip.failedCount >= strip.count) return;
     this.filmstripJobs.add(key);
     void this.queue.enqueue(async () => {
       try {
@@ -889,31 +905,38 @@ export class ClipperApp {
     });
   }
 
-  private async buildFilmstrip(kind: "source" | "clip", id: string): Promise<void> {
-    let input: string | undefined;
-    let duration = 0;
+  /** What a strip is extracted from: the source, the cut clip file, or the clip's source range while it is not cut yet. */
+  private filmstripInput(
+    kind: "source" | "clip",
+    id: string,
+  ): { input: string; duration: number; range: { start: number; end: number } | null } | null {
     if (kind === "source") {
       const source = this.getSource(id);
-      if (!source || !fs.existsSync(source.path)) return;
-      input = source.path;
-      duration = source.duration;
-    } else {
-      const clip = this.getClip(id);
-      if (!clip) return;
-      const clipFile = clip.status === "ready" ? this.resolveClipFile(clip) : null;
-      if (clipFile) {
-        input = clipFile;
-        duration = clip.duration;
-      } else if (clip.source_id) {
-        const source = this.getSource(clip.source_id);
-        if (!source || !fs.existsSync(source.path)) return;
-        input = source.path;
-        duration = clip.end_sec - clip.start_sec;
-      }
+      if (!source || !fs.existsSync(source.path)) return null;
+      return { input: source.path, duration: source.duration, range: null };
     }
-    if (!input) return;
+    const clip = this.getClip(id);
+    if (!clip) return null;
+    const clipFile = clip.status === "ready" ? this.resolveClipFile(clip) : null;
+    if (clipFile) return { input: clipFile, duration: clip.duration, range: null };
+    if (!clip.source_id) return null;
+    const source = this.getSource(clip.source_id);
+    if (!source || !fs.existsSync(source.path)) return null;
+    return {
+      input: source.path,
+      duration: clip.end_sec - clip.start_sec,
+      range: { start: clip.start_sec, end: clip.end_sec },
+    };
+  }
+
+  private async buildFilmstrip(kind: "source" | "clip", id: string): Promise<void> {
+    const key = `${kind}:${id}`;
+    const target = this.filmstripInput(kind, id);
+    if (!target) return;
+    const { input, duration, range } = target;
     const count = this.filmstripCount(duration);
     const dir = kind === "source" ? this.sourceStripDir(id) : this.clipStripDir(id);
+    this.filmstripFailures.delete(key);
     if (!stripMetaCurrent(dir, count)) resetStripDir(dir);
     else fs.mkdirSync(dir, { recursive: true });
     writeStripMeta(dir, {
@@ -921,14 +944,12 @@ export class ClipperApp {
       width: FILMSTRIP_FRAME_WIDTH,
       height: FILMSTRIP_FRAME_HEIGHT,
     });
-    if (kind === "clip") {
-      const clip = this.getClip(id);
-      if (clip && !(clip.status === "ready" && this.resolveClipFile(clip))) {
-        await this.buildRangedStrip(input, clip.start_sec, clip.end_sec, count, dir, kind, id);
-        return;
-      }
+    if (range) {
+      const failed = await this.buildRangedStrip(input, range.start, range.end, count, dir, kind, id);
+      this.filmstripFailures.set(key, { input, count, failed: new Set(failed) });
+      return;
     }
-    await extractFilmstrip(input, duration, count, dir, (_index, readyCount) => {
+    const failed = await extractFilmstrip(input, duration, count, dir, (_index, readyCount) => {
       this.events.emitEvent({
         type: "filmstrip",
         kind,
@@ -937,6 +958,7 @@ export class ClipperApp {
         count,
       });
     });
+    this.filmstripFailures.set(key, { input, count, failed: new Set(failed) });
     const ready = this.getFilmstrip(kind, id);
     this.events.emitEvent({
       type: "filmstrip",
@@ -955,9 +977,9 @@ export class ClipperApp {
     dir: string,
     kind: "source" | "clip",
     id: string,
-  ): Promise<void> {
+  ): Promise<number[]> {
     const duration = Math.max(end - start, 0.04);
-    await extractFilmstrip(
+    return extractFilmstrip(
       input,
       duration,
       count,

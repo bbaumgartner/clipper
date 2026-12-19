@@ -62,6 +62,10 @@ export type Filmstrip = {
   duration: number;
   count: number;
   readyCount: number;
+  /** Frames the last finished build could not extract; they are not retried. */
+  failedCount: number;
+  /** A build is queued or running, so more frames may still arrive. */
+  building: boolean;
   frames: FilmstripFrame[];
 };
 
