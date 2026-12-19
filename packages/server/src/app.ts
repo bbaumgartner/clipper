@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
+  AUDIO_LEVELS_PER_SEC,
+  AUDIO_LEVEL_FLOOR_DB,
   FILMSTRIP_FRAME_HEIGHT,
   FILMSTRIP_FRAME_WIDTH,
   LIST_THUMB_MAX,
@@ -9,6 +11,7 @@ import {
   filmstripFrameFile,
   filmstripFrameTime,
   isHtml5Safe,
+  type AudioLevels,
   type Clip,
   type Filmstrip,
   type PlaybackStatus,
@@ -29,6 +32,7 @@ import {
   cutCopy,
   cutEncode,
   encodePreview,
+  extractAudioLevels,
   extractFilmstrip,
   extractThumbs,
   keyframesNear,
@@ -49,6 +53,7 @@ const KIND_FILE_RE = new RegExp(
   "i",
 );
 const THUMB_RE = new RegExp(`^(source|clip)-(${UUID_RE})-\\d+(?:\\.part)?\\.jpg$`, "i");
+const AUDIO_FILE_RE = new RegExp(`^(source|clip)-(${UUID_RE})(?:\\.part)?\\.json$`, "i");
 const STRIP_DIR_RE = new RegExp(`^(source|clip)-(${UUID_RE})$`, "i");
 
 export class ClipperApp {
@@ -60,6 +65,7 @@ export class ClipperApp {
   readonly clipsDir: string;
   readonly stripsDir: string;
   readonly previewsDir: string;
+  readonly audioDir: string;
   private filmstripJobs = new Set<string>();
   /** In-flight cut job per clip id, so export can wait for just the clips it needs. */
   private cutJobs = new Map<string, Promise<void>>();
@@ -68,6 +74,9 @@ export class ClipperApp {
   private listThumbJobs = new Set<string>();
   private previewJobs = new Set<string>();
   private previewErrors = new Map<string, string>();
+  private audioJobs = new Set<string>();
+  /** Input whose audio level extraction failed, keyed like audioJobs; not retried for that input until restart. */
+  private audioFailures = new Map<string, string>();
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
@@ -75,10 +84,12 @@ export class ClipperApp {
     this.clipsDir = path.join(this.dataDir, "clips");
     this.stripsDir = path.join(this.dataDir, "filmstrips");
     this.previewsDir = path.join(this.dataDir, "previews");
+    this.audioDir = path.join(this.dataDir, "audio");
     fs.mkdirSync(this.thumbsDir, { recursive: true });
     fs.mkdirSync(this.clipsDir, { recursive: true });
     fs.mkdirSync(this.stripsDir, { recursive: true });
     fs.mkdirSync(this.previewsDir, { recursive: true });
+    fs.mkdirSync(this.audioDir, { recursive: true });
     this.db = openDb(this.dataDir);
     this.refreshBrokenFlags();
     this.migrateRelativeClipPaths();
@@ -155,6 +166,9 @@ export class ClipperApp {
     for (const name of this.readNames(this.thumbsDir)) {
       if (this.isTempName(name)) fs.rmSync(path.join(this.thumbsDir, name), { force: true });
     }
+    for (const name of this.readNames(this.audioDir)) {
+      if (this.isTempName(name)) fs.rmSync(path.join(this.audioDir, name), { force: true });
+    }
     for (const name of this.readNames(this.dataDir)) {
       if (name.startsWith("concat-") && name.endsWith(".txt")) {
         fs.rmSync(path.join(this.dataDir, name), { force: true });
@@ -199,6 +213,11 @@ export class ClipperApp {
       const strip = STRIP_DIR_RE.exec(name);
       if (!strip || this.knownKind(strip[1] ?? "", strip[2] ?? "", known)) continue;
       fs.rmSync(path.join(this.stripsDir, name), { recursive: true, force: true });
+    }
+    for (const name of this.readNames(this.audioDir)) {
+      const audio = AUDIO_FILE_RE.exec(name);
+      if (!audio || this.knownKind(audio[1] ?? "", audio[2] ?? "", known)) continue;
+      fs.rmSync(path.join(this.audioDir, name), { force: true });
     }
   }
 
@@ -279,6 +298,10 @@ export class ClipperApp {
 
   clipStripDir(id: string): string {
     return path.join(this.stripsDir, `clip-${id}`);
+  }
+
+  audioLevelsPath(kind: "source" | "clip", id: string): string {
+    return path.join(this.audioDir, `${kind}-${id}.json`);
   }
 
   previewPath(kind: "source" | "clip", id: string): string {
@@ -633,6 +656,7 @@ export class ClipperApp {
     this.db.prepare("DELETE FROM sources WHERE id = ?").run(id);
     this.removeListThumbs("source", id);
     fs.rmSync(this.sourceStripDir(id), { recursive: true, force: true });
+    fs.rmSync(this.audioLevelsPath("source", id), { force: true });
     fs.rmSync(this.previewPath("source", id), { force: true });
     fs.rmSync(`${this.previewPath("source", id)}.part.mp4`, { force: true });
   }
@@ -785,6 +809,7 @@ export class ClipperApp {
     fs.rmSync(this.clipFilePath(id), { force: true });
     this.removeListThumbs("clip", id);
     fs.rmSync(this.clipStripDir(id), { recursive: true, force: true });
+    fs.rmSync(this.audioLevelsPath("clip", id), { force: true });
     fs.rmSync(this.previewPath("clip", id), { force: true });
     fs.rmSync(`${this.previewPath("clip", id)}.part.mp4`, { force: true });
     fs.rmSync(`${this.clipFilePath(id)}.part.mp4`, { force: true });
@@ -1002,6 +1027,88 @@ export class ClipperApp {
       },
       start,
     );
+  }
+
+  getAudioLevels(kind: "source" | "clip", id: string): AudioLevels | null {
+    const exists = kind === "source" ? this.getSource(id) : this.getClip(id);
+    if (!exists) return null;
+    const base = { kind, id, rate: AUDIO_LEVELS_PER_SEC };
+    const levels = this.readAudioLevels(kind, id);
+    if (levels) return { ...base, status: "ready", levels };
+    const key = `${kind}:${id}`;
+    if (this.audioJobs.has(key)) return { ...base, status: "pending", levels: [] };
+    const target = this.audioInput(kind, id);
+    if (!target) return { ...base, status: "failed", levels: [] };
+    if (!target.hasAudio) return { ...base, status: "none", levels: [] };
+    if (this.audioFailures.get(key) === target.input) return { ...base, status: "failed", levels: [] };
+    return { ...base, status: "pending", levels: [] };
+  }
+
+  ensureAudioLevels(kind: "source" | "clip", id: string): void {
+    const key = `${kind}:${id}`;
+    if (this.audioJobs.has(key) || this.readAudioLevels(kind, id)) return;
+    const target = this.audioInput(kind, id);
+    if (!target?.hasAudio || this.audioFailures.get(key) === target.input) return;
+    this.audioJobs.add(key);
+    void this.queue.enqueue(async () => {
+      try {
+        await this.buildAudioLevels(kind, id);
+      } finally {
+        this.audioJobs.delete(key);
+      }
+    });
+  }
+
+  /** Cached levels, or null if missing, unreadable or computed at another rate. */
+  private readAudioLevels(kind: "source" | "clip", id: string): number[] | null {
+    try {
+      const raw = fs.readFileSync(this.audioLevelsPath(kind, id), "utf8");
+      const json = JSON.parse(raw) as { rate?: unknown; levels?: unknown };
+      if (json.rate !== AUDIO_LEVELS_PER_SEC || !Array.isArray(json.levels)) return null;
+      return json.levels as number[];
+    } catch {
+      return null;
+    }
+  }
+
+  /** Same input as the filmstrip, plus whether that input has an audio stream. */
+  private audioInput(
+    kind: "source" | "clip",
+    id: string,
+  ): { input: string; range: { start: number; end: number } | null; hasAudio: boolean } | null {
+    const target = this.filmstripInput(kind, id);
+    if (!target) return null;
+    let codec = "";
+    if (kind === "source") {
+      codec = this.getSource(id)?.audio_codec ?? "";
+    } else {
+      const clip = this.getClip(id);
+      if (!target.range) codec = clip?.audio_codec ?? "";
+      else if (clip?.source_id) codec = this.getSource(clip.source_id)?.audio_codec ?? "";
+    }
+    return { input: target.input, range: target.range, hasAudio: codec !== "" };
+  }
+
+  private async buildAudioLevels(kind: "source" | "clip", id: string): Promise<void> {
+    const target = this.audioInput(kind, id);
+    if (!target?.hasAudio) return;
+    const file = this.audioLevelsPath(kind, id);
+    const tmp = file.replace(/\.json$/, ".part.json");
+    try {
+      const levels = await extractAudioLevels(
+        target.input,
+        AUDIO_LEVELS_PER_SEC,
+        AUDIO_LEVEL_FLOOR_DB,
+        target.range ?? undefined,
+      );
+      if (!(kind === "source" ? this.getSource(id) : this.getClip(id))) return;
+      fs.writeFileSync(tmp, JSON.stringify({ rate: AUDIO_LEVELS_PER_SEC, levels }));
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      this.audioFailures.set(`${kind}:${id}`, target.input);
+      console.warn(`clipper: audio levels failed for ${kind} ${id}:`, err instanceof Error ? err.message : err);
+    }
   }
 
   async exportSequence(outputPath: string): Promise<string> {

@@ -219,6 +219,81 @@ export async function extractThumbs(
   }
 }
 
+const AUDIO_LEVEL_SAMPLE_RATE = 8000;
+
+/**
+ * Loudness of the first audio stream per 1/rate s window, as 0..1 on a dB scale
+ * from floorDb to full scale. Decodes to 8 kHz mono PCM and takes the RMS of each window.
+ */
+export function extractAudioLevels(
+  input: string,
+  rate: number,
+  floorDb: number,
+  range?: { start: number; end: number },
+): Promise<number[]> {
+  const args = ["-hide_banner", "-nostdin", "-v", "error"];
+  if (range) {
+    args.push("-ss", range.start.toFixed(3), "-t", Math.max(range.end - range.start, 0.04).toFixed(3));
+  }
+  args.push(
+    "-i",
+    input,
+    "-map",
+    "0:a:0",
+    "-vn",
+    "-sn",
+    "-dn",
+    "-ac",
+    "1",
+    "-ar",
+    String(AUDIO_LEVEL_SAMPLE_RATE),
+    "-f",
+    "s16le",
+    "-",
+  );
+  const window = Math.max(1, Math.round(AUDIO_LEVEL_SAMPLE_RATE / rate));
+  const levels: number[] = [];
+  let sumSq = 0;
+  let samples = 0;
+  let carry: Buffer | null = null;
+  const push = () => {
+    const rms = Math.sqrt(sumSq / samples) / 32768;
+    const db = rms > 0 ? 20 * Math.log10(rms) : floorDb;
+    const level = Math.min(1, Math.max(0, (db - floorDb) / -floorDb));
+    levels.push(Math.round(level * 100) / 100);
+    sumSq = 0;
+    samples = 0;
+  };
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegBin(), args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (c: string) => {
+      stderr += c;
+    });
+    child.stdout.on("data", (chunk: Buffer) => {
+      const buf: Buffer = carry ? Buffer.concat([carry, chunk]) : chunk;
+      const usable = buf.length - (buf.length % 2);
+      for (let i = 0; i < usable; i += 2) {
+        const v = buf.readInt16LE(i);
+        sumSq += v * v;
+        samples += 1;
+        if (samples === window) push();
+      }
+      carry = usable < buf.length ? buf.subarray(usable) : null;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `ffmpeg exited ${code}`));
+        return;
+      }
+      if (samples > 0) push();
+      resolve(levels);
+    });
+  });
+}
+
 export async function extractFilmstrip(
   input: string,
   duration: number,

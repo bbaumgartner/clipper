@@ -99,6 +99,14 @@ export async function startServer(opts: StartServerOptions): Promise<{
     return app.getFilmstrip("source", id);
   });
 
+  fastify.get("/api/sources/:id/audio-levels", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    app.ensureAudioLevels("source", id);
+    const levels = app.getAudioLevels("source", id);
+    if (!levels) return reply.code(404).send({ error: "not found" });
+    return levels;
+  });
+
   fastify.get("/api/sources/:id/filmstrip/:n", async (req, reply) => {
     const { id, n } = req.params as { id: string; n: string };
     const file = path.join(app.sourceStripDir(id), filmstripFrameFile(Number(n)));
@@ -183,6 +191,14 @@ export async function startServer(opts: StartServerOptions): Promise<{
     const { id } = req.params as { id: string };
     app.ensureFilmstrip("clip", id);
     return app.getFilmstrip("clip", id);
+  });
+
+  fastify.get("/api/clips/:id/audio-levels", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    app.ensureAudioLevels("clip", id);
+    const levels = app.getAudioLevels("clip", id);
+    if (!levels) return reply.code(404).send({ error: "not found" });
+    return levels;
   });
 
   fastify.get("/api/clips/:id/filmstrip/:n", async (req, reply) => {

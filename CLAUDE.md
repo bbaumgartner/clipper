@@ -75,6 +75,7 @@ Any website open in the user's browser can drive the local server.
   | `thumbs/{source,clip}-<id>-<n>.jpg` | The 20 thumbnails per row in the panel lists (`LIST_THUMB_MAX`) |
   | `filmstrips/{source,clip}-<id>/frame_NNNNN.jpg` | Filmstrip frames, plus `strip.json` metadata |
   | `previews/{source,clip}-<id>.mp4` | Proxy encodes for media Chromium can't play |
+  | `audio/{source,clip}-<id>.json` | Loudness per 50 ms (`AUDIO_LEVELS_PER_SEC`), drawn over the filmstrip |
 
 - **Crash safety:**
   - Outputs are written to `*.part.*` files and then renamed.
@@ -101,6 +102,10 @@ Any website open in the user's browser can drive the local server.
   - There are 5 × round(duration / 10 s) frames, one every 2 s. The coarse 10 s frames are extracted first (`filmstripExtractOrder`).
   - A clip that is still pending gets its strip from its range of the source.
   - Frames that fail are remembered in memory (`filmstripFailures`) and are not retried until the input or the frame count changes, or the server restarts.
+- **Audio levels:**
+  - `/api/{sources,clips}/:id/audio-levels` queues one ffmpeg job that decodes the first audio stream to 8 kHz mono PCM and stores the RMS loudness of each window, mapped from `AUDIO_LEVEL_FLOOR_DB` to 0 dBFS as 0..1.
+  - It reads the same input as the filmstrip, so a pending clip gets the levels of its source range. Media without an audio codec reports `none`. Failures are remembered per input in `audioFailures` until restart.
+  - `Filmstrip.tsx` draws them as an SVG area along the bottom of the frames, using the inverse of the playhead's time→x mapping so it stays aligned in magnify mode.
 
 ## Client architecture (`packages/client/src`)
 

@@ -69,6 +69,17 @@ export type Filmstrip = {
   frames: FilmstripFrame[];
 };
 
+export type AudioLevels = {
+  kind: "source" | "clip";
+  id: string;
+  /** Level windows per second of media (AUDIO_LEVELS_PER_SEC when computed). */
+  rate: number;
+  /** pending: queued or running; none: the media has no audio. */
+  status: "pending" | "ready" | "none" | "failed";
+  /** Loudness of each 1/rate s window, 0 (at or below AUDIO_LEVEL_FLOOR_DB) to 1 (full scale). */
+  levels: number[];
+};
+
 export type JobKind = "preview" | "thumbs" | "cut";
 
 export type JobEvent = {
@@ -161,6 +172,8 @@ export const FILMSTRIP_MAG_RADIUS_SEC = 10;
 export const FILMSTRIP_FRAME_PAD = 5;
 export const FILMSTRIP_FRAME_WIDTH = 192;
 export const FILMSTRIP_FRAME_HEIGHT = 108;
+export const AUDIO_LEVELS_PER_SEC = 20;
+export const AUDIO_LEVEL_FLOOR_DB = -60;
 export const LIST_THUMB_MIN = 5;
 export const LIST_THUMB_MAX = 20;
 export const LIST_THUMB_WIDTH = 72;

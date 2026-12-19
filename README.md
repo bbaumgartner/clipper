@@ -17,7 +17,7 @@ This is also a test bed for state-of-the-art coding models. Everything has been 
 ## Features
 
 - Three panels: Source, Clips, Video
-- Overlay player with filmstrip and fast cutter
+- Overlay player with filmstrip, audio volume graph and fast cutter
 - Keyboard-first navigation
 
 ## Download

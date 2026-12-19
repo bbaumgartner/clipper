@@ -5,6 +5,7 @@ import {
   SEEK_STEP_SEC,
   isHtml5Safe,
   type Clip,
+  type AudioLevels,
   type Filmstrip,
   type Source,
 } from "@clipper/shared";
@@ -56,6 +57,7 @@ export function OverlayPlayer(props: {
     props.overlay.mode === "video" ? props.overlay.startIndex : 0,
   );
   const [strip, setStrip] = useState<Filmstrip | null>(null);
+  const [levels, setLevels] = useState<AudioLevels | null>(null);
   const [playSrc, setPlaySrc] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [magnify, setMagnify] = useState(false);
@@ -194,6 +196,28 @@ export function OverlayPlayer(props: {
       const settled = !next.building && next.readyCount + next.failedCount >= next.count;
       if (complete || settled) {
         window.clearInterval(timer);
+      }
+    };
+    void load();
+    timer = window.setInterval(() => void load(), 800);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [item?.stripKind, item?.stripId]);
+
+  useEffect(() => {
+    if (!item) return;
+    let stop = false;
+    let timer = 0;
+    const load = async () => {
+      try {
+        const next = await api.audioLevels(item.stripKind, item.stripId);
+        if (stop) return;
+        setLevels(next);
+        if (next.status !== "pending") window.clearInterval(timer);
+      } catch {
+        // try again on the next tick
       }
     };
     void load();
@@ -381,6 +405,7 @@ export function OverlayPlayer(props: {
         kind={item.stripKind}
         id={item.stripId}
         strip={strip}
+        levels={levels}
         currentTime={item.end != null ? time - item.start : time}
         duration={item.end != null ? item.end - item.start : item.duration}
         magnify={magnify}

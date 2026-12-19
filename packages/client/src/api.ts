@@ -1,4 +1,4 @@
-import type { Clip, Filmstrip, PlaybackStatus, Source, SseEvent } from "@clipper/shared";
+import type { AudioLevels, Clip, Filmstrip, PlaybackStatus, Source, SseEvent } from "@clipper/shared";
 
 declare global {
   interface Window {
@@ -64,6 +64,8 @@ export const api = {
   clipInSequence: (id: string) =>
     json<{ inSequence: boolean }>(`/api/clips/${id}/in-sequence`),
   filmstripClip: (id: string) => json<Filmstrip>(`/api/clips/${id}/filmstrip`),
+  audioLevels: (kind: "source" | "clip", id: string) =>
+    json<AudioLevels>(`/api/${kind === "source" ? "sources" : "clips"}/${id}/audio-levels`),
   sequence: () => json<{ clipIds: string[] }>("/api/sequence"),
   setSequence: (clipIds: string[]) =>
     json<{ clipIds: string[] }>("/api/sequence", {

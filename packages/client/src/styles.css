@@ -80,6 +80,14 @@ button.danger { background: #3f1212; border-color: #7f1d1d; }
 .filmstrip img, .filmstrip .slot { height: 100%; width: 192px; flex-shrink: 0; object-fit: cover; background: #1a1a1a; }
 .filmstrip-wrap.has-cut .filmstrip img,
 .filmstrip-wrap.has-cut .filmstrip .slot { height: calc(100% - var(--filmstrip-cut-gutter)); }
+.filmstrip .volume { position: absolute; left: 0; top: 0; height: 100%; z-index: 1; pointer-events: none; }
+.filmstrip-wrap.has-cut .filmstrip .volume { height: calc(100% - var(--filmstrip-cut-gutter)); }
+.filmstrip .volume path {
+  fill: color-mix(in srgb, var(--blue) 45%, transparent);
+  stroke: #fffc;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
 .playhead,
 .cut-mark {
   position: absolute;
