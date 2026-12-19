@@ -114,6 +114,7 @@ Any website open in the user's browser can drive the local server.
 
 ## Release and conventions
 
+- **Trunk-based development:** don't create branches or pull requests in this repo. Commit directly on `main` and push to `origin/main` when asked to commit or push.
 - **Release:** every push to `main` runs `.github/workflows/build.yml`. It builds unsigned zips for macOS arm64, Linux and Windows as version `0.1.<run_number>`, then replaces the assets of the `latest` GitHub release. On macOS the app is ad-hoc signed in `packages/electron/after-pack.cjs`.
 - **Commit messages:** one sentence in the imperative, ending with a period, e.g. "Order clips by their position in the source video."
 - **Shortcuts:** the keyboard shortcut table in README.md is the reference for user-facing key behaviour. Keep it in sync when you change shortcuts.
