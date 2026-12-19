@@ -135,12 +135,28 @@ export type SourcesQuery = {
   sort: "date" | "name";
 };
 
+/**
+ * `ready`: something is playable now. `proxy`: the URL to use is the preview
+ * proxy (`?proxy=1`). `encoding`: a better version is still being measured or
+ * encoded, so the client should keep polling. `progress` (0..1, optional): how
+ * far the preview proxy encode has got while it is running.
+ */
 export type PlaybackStatus = {
   ready: boolean;
   encoding: boolean;
   proxy: boolean;
   error: string | null;
+  progress?: number;
 };
+
+/** Keyframe interval of preview encodes and re-encoded cuts, for smooth seeking. */
+export const SCRUB_KEYFRAME_INTERVAL_SEC = 0.5;
+
+/** Media whose largest keyframe gap exceeds this gets a preview proxy for smooth seeking. */
+export const SCRUB_MAX_KEYFRAME_GAP_SEC = 1;
+
+/** How much of the start of a file is sampled to measure the keyframe gap. */
+export const KEYFRAME_GAP_PROBE_SEC = 120;
 
 const HTML5_SAFE_VIDEO = new Set(["h264", "vp8", "vp9", "av1", "av01"]);
 const HTML5_AUDIO = new Set(["", "aac", "mp3", "opus", "vorbis", "flac", "mp4a"]);

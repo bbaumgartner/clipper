@@ -43,6 +43,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function encodingNote(progress?: number): string {
+  const base = "Encoding a playable preview…";
+  return typeof progress === "number" ? `${base} ${Math.floor(progress * 100)}%` : base;
+}
+
 export function OverlayPlayer(props: {
   overlay: OverlayState;
   sources: Source[];
@@ -64,6 +69,13 @@ export function OverlayPlayer(props: {
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const shiftHeldRef = useRef(false);
+  const playSrcRef = useRef<string | null>(null);
+  playSrcRef.current = playSrc;
+  // Position and play state to restore after switching to the preview proxy.
+  const resumeRef = useRef<{ time: number; paused: boolean } | null>(null);
+  // Latest arrow-key seek target not yet reached; seeks are coalesced while one is in flight.
+  const pendingSeekRef = useRef<number | null>(null);
+  const lastAssignedRef = useRef<number | null>(null);
 
   function applyPlaybackRate() {
     const v = videoRef.current;
@@ -79,17 +91,17 @@ export function OverlayPlayer(props: {
     let stop = false;
     setPlaySrc(null);
     setNote("");
-    const safe = isHtml5Safe(item.fileName, item.videoCodec, item.audioCodec);
-    if (safe) {
-      setPlaySrc(item.src);
-      return () => {
-        stop = true;
-      };
-    }
-    const waitProxy = async () => {
-      setNote("Encoding a playable preview…");
+    resumeRef.current = null;
+    const run = async () => {
+      let first = true;
       while (!stop) {
-        const status = await api.playback(item.playKind, item.playId);
+        let status;
+        try {
+          status = await api.playback(item.playKind, item.playId);
+        } catch {
+          if (!stop && first) setPlaySrc(item.src);
+          return;
+        }
         if (stop) return;
         if (status.error) {
           setNote(status.error);
@@ -97,13 +109,24 @@ export function OverlayPlayer(props: {
         }
         if (status.ready) {
           setNote("");
-          setPlaySrc(mediaUrl(item.playKind, item.playId, status.proxy));
-          return;
+          const url = mediaUrl(item.playKind, item.playId, status.proxy);
+          if (first) {
+            setPlaySrc(url);
+          } else if (status.proxy && playSrcRef.current !== url) {
+            const v = videoRef.current;
+            if (v) resumeRef.current = { time: v.currentTime, paused: v.paused };
+            setPlaySrc(url);
+          }
+          first = false;
+          if (!status.encoding) return;
+          await sleep(2000);
+        } else {
+          setNote(encodingNote(status.progress));
+          await sleep(800);
         }
-        await sleep(800);
       }
     };
-    void waitProxy();
+    void run();
     return () => {
       stop = true;
     };
@@ -114,6 +137,8 @@ export function OverlayPlayer(props: {
     if (!v || !item || !playSrc) return;
     let cancelled = false;
     let fallback = false;
+    pendingSeekRef.current = null;
+    lastAssignedRef.current = null;
 
     const tryPlay = () => {
       if (cancelled) return;
@@ -126,12 +151,18 @@ export function OverlayPlayer(props: {
     const onReady = () => {
       if (cancelled) return;
       applyPlaybackRate();
-      if (item.start > 0.01) {
-        const onSeeked = () => tryPlay();
-        v.addEventListener("seeked", onSeeked, { once: true });
-        v.currentTime = item.start;
+      const resume = resumeRef.current;
+      resumeRef.current = null;
+      const target = resume ? resume.time : item.start;
+      const proceed = () => {
+        if (resume?.paused) v.pause();
+        else tryPlay();
+      };
+      if (target > 0.01) {
+        v.addEventListener("seeked", proceed, { once: true });
+        v.currentTime = target;
       } else {
-        tryPlay();
+        proceed();
       }
     };
 
@@ -142,7 +173,7 @@ export function OverlayPlayer(props: {
         return;
       }
       fallback = true;
-      setNote("Encoding a playable preview…");
+      setNote(encodingNote());
       void (async () => {
         while (!cancelled) {
           const status = await api.playback(item.playKind, item.playId);
@@ -156,6 +187,7 @@ export function OverlayPlayer(props: {
             setPlaySrc(mediaUrl(item.playKind, item.playId, true));
             return;
           }
+          setNote(encodingNote(status.progress));
           await sleep(800);
         }
       })();
@@ -268,6 +300,23 @@ export function OverlayPlayer(props: {
     };
   }, [item?.end, playSrc, props.overlay.mode, props.sequenceIds, props.clips]);
 
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onSeeked = () => {
+      const pending = pendingSeekRef.current;
+      if (pending === null) return;
+      if (pending !== lastAssignedRef.current) {
+        lastAssignedRef.current = pending;
+        v.currentTime = pending;
+      } else {
+        pendingSeekRef.current = null;
+      }
+    };
+    v.addEventListener("seeked", onSeeked);
+    return () => v.removeEventListener("seeked", onSeeked);
+  }, []);
+
   const itemRef = useRef(item);
   itemRef.current = item;
   const isCutRef = useRef(isCut);
@@ -288,7 +337,14 @@ export function OverlayPlayer(props: {
     if (!v || !it) return;
     const min = it.start;
     const max = it.end ?? it.duration;
-    v.currentTime = Math.min(max, Math.max(min, v.currentTime + delta));
+    const base = pendingSeekRef.current ?? v.currentTime;
+    const target = Math.min(max, Math.max(min, base + delta));
+    setTime(target);
+    pendingSeekRef.current = target;
+    if (!v.seeking) {
+      lastAssignedRef.current = target;
+      v.currentTime = target;
+    }
   }
 
   function togglePlay() {

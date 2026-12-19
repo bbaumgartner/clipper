@@ -8,6 +8,8 @@ import {
   filmstripExtractOrder,
   filmstripFrameFile,
   filmstripFrameTime,
+  KEYFRAME_GAP_PROBE_SEC,
+  SCRUB_KEYFRAME_INTERVAL_SEC,
 } from "@clipper/shared";
 
 const require = createRequire(import.meta.url);
@@ -48,6 +50,7 @@ function ffprobeBin(): string {
 export function runCommand(
   bin: string,
   args: string[],
+  onStdout?: (chunk: string) => void,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -57,6 +60,7 @@ export function runCommand(
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (c: string) => {
       stdout += c;
+      onStdout?.(c);
     });
     child.stderr.on("data", (c: string) => {
       stderr += c;
@@ -68,12 +72,33 @@ export function runCommand(
   });
 }
 
-export async function runFfmpeg(args: string[]): Promise<void> {
-  const { code, stderr } = await runCommand(ffmpegBin(), [
-    "-hide_banner",
-    "-y",
-    ...args,
-  ]);
+export async function runFfmpeg(
+  args: string[],
+  progress?: { duration: number; onProgress: (fraction: number) => void },
+): Promise<void> {
+  const head = ["-hide_banner", "-y"];
+  let onStdout: ((chunk: string) => void) | undefined;
+  if (progress && progress.duration > 0) {
+    head.push("-progress", "pipe:1", "-nostats");
+    let remainder = "";
+    onStdout = (chunk) => {
+      const lines = (remainder + chunk).split("\n");
+      remainder = lines.pop() ?? "";
+      for (const line of lines) {
+        const m = /^out_time_us=(\S+)/.exec(line.trim());
+        if (!m) continue;
+        const us = Number(m[1]);
+        if (!Number.isFinite(us)) continue;
+        const fraction = Math.min(1, Math.max(0, us / 1e6 / progress.duration));
+        progress.onProgress(fraction);
+      }
+    };
+  }
+  const { code, stderr } = await runCommand(
+    ffmpegBin(),
+    [...head, ...args],
+    onStdout,
+  );
   if (code !== 0) {
     throw new Error(stderr.trim() || `ffmpeg exited ${code}`);
   }
@@ -166,6 +191,44 @@ export async function keyframesNear(
     }
   }
   return times;
+}
+
+/** Largest gap between keyframes in the first KEYFRAME_GAP_PROBE_SEC of the file. */
+export async function keyframeGap(filePath: string): Promise<number> {
+  const { stdout, code } = await runCommand(ffprobeBin(), [
+    "-v",
+    "error",
+    "-select_streams",
+    "v:0",
+    "-show_entries",
+    "packet=pts_time,flags",
+    "-read_intervals",
+    `%+${KEYFRAME_GAP_PROBE_SEC}`,
+    "-of",
+    "csv=p=0",
+    filePath,
+  ]);
+  if (code !== 0) throw new Error("ffprobe failed to read keyframes");
+  const keys: number[] = [];
+  let last = -Infinity;
+  for (const line of stdout.split("\n")) {
+    const [pts, flags] = line.trim().split(",");
+    if (!pts) continue;
+    const t = Number(pts);
+    if (!Number.isFinite(t)) continue;
+    if (t > last) last = t;
+    if (flags?.includes("K")) keys.push(t);
+  }
+  keys.sort((a, b) => a - b);
+  let gap = 0;
+  for (let i = 1; i < keys.length; i++) gap = Math.max(gap, (keys[i] ?? 0) - (keys[i - 1] ?? 0));
+  const tail = keys[keys.length - 1];
+  if (tail !== undefined && last > tail) gap = Math.max(gap, last - tail);
+  return gap;
+}
+
+function scrubGop(fps: number): string {
+  return String(Math.max(1, Math.round((fps || 30) * SCRUB_KEYFRAME_INTERVAL_SEC)));
 }
 
 export function onKeyframe(t: number, keyframes: number[], fps: number): boolean {
@@ -349,6 +412,7 @@ export async function cutEncode(
   start: number,
   end: number,
   output: string,
+  fps: number,
 ): Promise<void> {
   const dur = Math.max(end - start, 0.04);
   await runFfmpeg([
@@ -364,6 +428,8 @@ export async function cutEncode(
     "veryfast",
     "-crf",
     "18",
+    "-g",
+    scrubGop(fps),
     "-c:a",
     "aac",
     "-b:a",
@@ -404,8 +470,12 @@ export async function encodePreview(
   input: string,
   output: string,
   hasAudio: boolean,
+  fps: number,
+  duration: number,
+  onProgress?: (fraction: number) => void,
 ): Promise<void> {
   const tmp = `${output}.part.mp4`;
+  const progress = onProgress ? { duration, onProgress } : undefined;
   if (await mediaFileReady(output)) {
     fs.rmSync(tmp, { force: true });
     return;
@@ -430,6 +500,8 @@ export async function encodePreview(
         input,
         "-c:v",
         "h264_videotoolbox",
+        "-g",
+        scrubGop(fps),
         "-b:v",
         "8M",
         "-pix_fmt",
@@ -440,7 +512,7 @@ export async function encodePreview(
         "-movflags",
         "+faststart",
         tmp,
-      ]);
+      ], progress);
       finish();
       return;
     } catch {
@@ -452,6 +524,8 @@ export async function encodePreview(
     input,
     "-c:v",
     "libx264",
+    "-g",
+    scrubGop(fps),
     "-preset",
     "ultrafast",
     "-crf",
@@ -464,7 +538,7 @@ export async function encodePreview(
     "-movflags",
     "+faststart",
     tmp,
-  ]);
+  ], progress);
   finish();
 }
 

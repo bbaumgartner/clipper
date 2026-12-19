@@ -18,6 +18,7 @@ export type SourceRow = {
   mtime: number;
   added_at: number;
   broken: number;
+  keyframe_gap: number | null;
 };
 
 export type ClipRow = {
@@ -37,6 +38,7 @@ export type ClipRow = {
   audio_codec: string;
   audio_rate: number;
   audio_channels: number;
+  keyframe_gap: number | null;
 };
 
 export type SqlStmt = {
@@ -90,7 +92,8 @@ export function openDb(dataDir: string): SqlDatabase {
       audio_channels INTEGER NOT NULL,
       mtime INTEGER NOT NULL,
       added_at INTEGER NOT NULL,
-      broken INTEGER NOT NULL DEFAULT 0
+      broken INTEGER NOT NULL DEFAULT 0,
+      keyframe_gap REAL
     );
     CREATE TABLE IF NOT EXISTS clips (
       id TEXT PRIMARY KEY,
@@ -108,13 +111,20 @@ export function openDb(dataDir: string): SqlDatabase {
       video_codec TEXT NOT NULL,
       audio_codec TEXT NOT NULL,
       audio_rate INTEGER NOT NULL,
-      audio_channels INTEGER NOT NULL
+      audio_channels INTEGER NOT NULL,
+      keyframe_gap REAL
     );
     CREATE TABLE IF NOT EXISTS sequence (
       position INTEGER PRIMARY KEY,
       clip_id TEXT NOT NULL
     );
   `);
+  for (const table of ["sources", "clips"]) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === "keyframe_gap")) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN keyframe_gap REAL`);
+    }
+  }
   return db;
 }
 

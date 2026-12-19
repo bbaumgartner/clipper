@@ -87,7 +87,7 @@ Any website open in the user's browser can drive the local server.
 - **Events:** state changes are pushed as `SseEvent`s (`source`, `clip`, `sequence`, `job`, `filmstrip`, `export`) through `EventBus`.
 - **Cutting** (`applySegments` → `runCut`):
   - Segments become `pending` clip rows.
-  - If both cut points are within one frame of a keyframe, the clip is stream-copied (`cutCopy`). Otherwise it is re-encoded to libx264/aac (`cutEncode`).
+  - If both cut points are within one frame of a keyframe, the clip is stream-copied (`cutCopy`). Otherwise it is re-encoded to libx264/aac (`cutEncode`) with a keyframe every `SCRUB_KEYFRAME_INTERVAL_SEC`, so seeking in it is smooth.
   - The result is then probed, thumbnails are extracted, and the clip becomes `ready`.
   - So clips from the same source can end up with different codecs.
 - **Export** (`exportSequence`):
@@ -95,7 +95,10 @@ Any website open in the user's browser can drive the local server.
   - Then writes an ffmpeg concat-demuxer list. It stream-copies if every clip matches on codec, size, fps and audio, and otherwise re-encodes (`concatEncode`).
 - **Playback:**
   - `isHtml5Safe` (shared) decides whether the original file can be played directly. If not, a preview proxy is encoded (h264_videotoolbox on macOS, falling back to libx264).
-  - The client polls `/playback` until the proxy is ready.
+  - Media with sparse keyframes also gets a proxy, because Chromium decodes from the previous keyframe on every seek. `ensurePreview` measures the largest keyframe gap over the first `KEYFRAME_GAP_PROBE_SEC` (`keyframeGap`, stored in the `keyframe_gap` column, NULL = not measured, reset when a clip is re-cut). A proxy is made when the gap exceeds `SCRUB_MAX_KEYFRAME_GAP_SEC`.
+  - Proxies use a keyframe every `SCRUB_KEYFRAME_INTERVAL_SEC`. The `job` events for preview encoding are only emitted when an encode actually runs.
+  - `/playback` returns `ready` (playable now), `proxy` (use `?proxy=1`) and `encoding` (a better version is still coming). The overlay plays the original at once, keeps polling while `encoding`, and switches to the proxy when ready, keeping position and play state. Unsafe media waits for the proxy.
+  - Arrow-key seeks in the overlay are coalesced: only the latest target is applied once the in-flight seek finishes.
   - `media.ts` serves files with HTTP Range support.
 - **Filmstrips:**
   - Each frame is a separate ffmpeg call.

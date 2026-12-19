@@ -7,6 +7,7 @@ import {
   FILMSTRIP_FRAME_HEIGHT,
   FILMSTRIP_FRAME_WIDTH,
   LIST_THUMB_MAX,
+  SCRUB_MAX_KEYFRAME_GAP_SEC,
   filmstripFineCount,
   filmstripFrameFile,
   filmstripFrameTime,
@@ -35,6 +36,7 @@ import {
   extractAudioLevels,
   extractFilmstrip,
   extractThumbs,
+  keyframeGap,
   keyframesNear,
   mediaFileReady,
   onKeyframe,
@@ -73,7 +75,10 @@ export class ClipperApp {
   private filmstripFailures = new Map<string, { input: string; count: number; failed: Set<number> }>();
   private listThumbJobs = new Set<string>();
   private previewJobs = new Set<string>();
+  /** Latest encode progress (0..1) of a running preview job, keyed like previewJobs. */
+  private previewProgress = new Map<string, number>();
   private previewErrors = new Map<string, string>();
+  private gapFailures = new Set<string>();
   private audioJobs = new Set<string>();
   /** Input whose audio level extraction failed, keyed like audioJobs; not retried for that input until restart. */
   private audioFailures = new Map<string, string>();
@@ -252,7 +257,7 @@ export class ClipperApp {
         continue;
       }
       this.db
-        .prepare("UPDATE clips SET status = 'pending', error = NULL, file_path = NULL WHERE id = ?")
+        .prepare("UPDATE clips SET status = 'pending', error = NULL, file_path = NULL, keyframe_gap = NULL WHERE id = ?")
         .run(clip.id);
       const next = this.getClip(clip.id);
       if (next) this.events.emitEvent({ type: "clip", clip: this.clipDto(next) });
@@ -311,7 +316,14 @@ export class ClipperApp {
   private originalMedia(
     kind: "source" | "clip",
     id: string,
-  ): { path: string; videoCodec: string; audioCodec: string } | null {
+  ): {
+    path: string;
+    videoCodec: string;
+    audioCodec: string;
+    fps: number;
+    gap: number | null;
+    duration: number;
+  } | null {
     if (kind === "source") {
       const source = this.getSource(id);
       if (!source || !fs.existsSync(source.path)) return null;
@@ -319,6 +331,9 @@ export class ClipperApp {
         path: source.path,
         videoCodec: source.video_codec,
         audioCodec: source.audio_codec,
+        fps: source.fps,
+        gap: source.keyframe_gap,
+        duration: source.duration,
       };
     }
     const clip = this.getClip(id);
@@ -329,6 +344,9 @@ export class ClipperApp {
       path: file,
       videoCodec: clip.video_codec,
       audioCodec: clip.audio_codec,
+      fps: clip.fps,
+      gap: clip.keyframe_gap,
+      duration: clip.duration,
     };
   }
 
@@ -341,53 +359,95 @@ export class ClipperApp {
     }
   }
 
+  private needsScrubProxy(gap: number | null): boolean {
+    return gap !== null && gap > SCRUB_MAX_KEYFRAME_GAP_SEC;
+  }
+
   ensurePreview(kind: "source" | "clip", id: string): void {
     const orig = this.originalMedia(kind, id);
     if (!orig) return;
-    if (isHtml5Safe(orig.path, orig.videoCodec, orig.audioCodec)) return;
-    if (this.previewReady(kind, id)) return;
     const key = `${kind}:${id}`;
+    const safe = isHtml5Safe(orig.path, orig.videoCodec, orig.audioCodec);
+    if (this.previewReady(kind, id)) return;
+    if (safe) {
+      // Original is playable; only a failed or unneeded scrub proxy is skipped.
+      if (this.previewErrors.has(key)) return;
+      if (orig.gap !== null && !this.needsScrubProxy(orig.gap)) return;
+      if (orig.gap === null && this.gapFailures.has(key)) return;
+    }
     if (this.previewJobs.has(key)) return;
     this.previewJobs.add(key);
     this.previewErrors.delete(key);
-    this.events.emitEvent({
-      type: "job",
-      kind: "preview",
+    const ids = {
       sourceId: kind === "source" ? id : undefined,
       clipId: kind === "clip" ? id : undefined,
-      status: "running",
-      message: "encoding preview",
-    });
+    };
     void this.queue.enqueue(async () => {
+      let encoding = false;
       let failed = false;
       try {
         const current = this.originalMedia(kind, id);
         if (!current) return;
-        if (isHtml5Safe(current.path, current.videoCodec, current.audioCodec)) return;
+        const currentSafe = isHtml5Safe(current.path, current.videoCodec, current.audioCodec);
+        let gap = current.gap;
+        if (gap === null) {
+          try {
+            gap = await keyframeGap(current.path);
+            const table = kind === "source" ? "sources" : "clips";
+            this.db.prepare(`UPDATE ${table} SET keyframe_gap = ? WHERE id = ?`).run(gap, id);
+          } catch {
+            this.gapFailures.add(key);
+          }
+        }
+        if (currentSafe && !this.needsScrubProxy(gap)) return;
         if (this.previewReady(kind, id)) return;
-        await encodePreview(current.path, this.previewPath(kind, id), Boolean(current.audioCodec));
+        encoding = true;
+        this.previewProgress.set(key, 0);
+        this.events.emitEvent({
+          type: "job",
+          kind: "preview",
+          ...ids,
+          status: "running",
+          progress: 0,
+          message: "encoding preview 0%",
+        });
+        let lastPct = 0;
+        await encodePreview(
+          current.path,
+          this.previewPath(kind, id),
+          Boolean(current.audioCodec),
+          current.fps,
+          current.duration,
+          (fraction) => {
+            this.previewProgress.set(key, fraction);
+            const pct = Math.floor(fraction * 100);
+            if (pct === lastPct) return;
+            lastPct = pct;
+            this.events.emitEvent({
+              type: "job",
+              kind: "preview",
+              ...ids,
+              status: "running",
+              progress: fraction,
+              message: `encoding preview ${pct}%`,
+            });
+          },
+        );
       } catch (err) {
         failed = true;
         const message = err instanceof Error ? err.message : String(err);
         this.previewErrors.set(key, message);
         fs.rmSync(this.previewPath(kind, id), { force: true });
         fs.rmSync(`${this.previewPath(kind, id)}.part.mp4`, { force: true });
-        this.events.emitEvent({
-          type: "job",
-          kind: "preview",
-          sourceId: kind === "source" ? id : undefined,
-          clipId: kind === "clip" ? id : undefined,
-          status: "failed",
-          message,
-        });
+        this.events.emitEvent({ type: "job", kind: "preview", ...ids, status: "failed", message });
       } finally {
         this.previewJobs.delete(key);
-        if (!failed) {
+        this.previewProgress.delete(key);
+        if (encoding && !failed) {
           this.events.emitEvent({
             type: "job",
             kind: "preview",
-            sourceId: kind === "source" ? id : undefined,
-            clipId: kind === "clip" ? id : undefined,
+            ...ids,
             status: "ready",
             message: "preview ready",
           });
@@ -399,11 +459,18 @@ export class ClipperApp {
   playbackStatus(kind: "source" | "clip", id: string): PlaybackStatus | null {
     const orig = this.originalMedia(kind, id);
     if (!orig) return null;
-    if (isHtml5Safe(orig.path, orig.videoCodec, orig.audioCodec)) {
-      return { ready: true, encoding: false, proxy: false, error: null };
-    }
     const key = `${kind}:${id}`;
     const error = this.previewErrors.get(key) ?? null;
+    if (isHtml5Safe(orig.path, orig.videoCodec, orig.audioCodec)) {
+      if (this.previewReady(kind, id)) {
+        return { ready: true, encoding: false, proxy: true, error: null };
+      }
+      const pending =
+        !error &&
+        (orig.gap === null ? !this.gapFailures.has(key) : this.needsScrubProxy(orig.gap));
+      if (pending) this.ensurePreview(kind, id);
+      return { ready: true, encoding: pending, proxy: false, error: null };
+    }
     if (this.previewReady(kind, id)) {
       return { ready: true, encoding: false, proxy: true, error: null };
     }
@@ -413,6 +480,7 @@ export class ClipperApp {
       encoding: this.previewJobs.has(key) || !error,
       proxy: true,
       error,
+      progress: this.previewProgress.get(key),
     };
   }
 
@@ -731,7 +799,10 @@ export class ClipperApp {
       this.failClip(id, "source file missing");
       return;
     }
-    this.db.prepare("UPDATE clips SET status = 'pending', error = NULL WHERE id = ?").run(id);
+    this.db
+      .prepare("UPDATE clips SET status = 'pending', error = NULL, keyframe_gap = NULL WHERE id = ?")
+      .run(id);
+    this.gapFailures.delete(`clip:${id}`);
     this.events.emitEvent({ type: "job", kind: "cut", clipId: id, status: "running", progress: 0 });
     const out = this.clipFilePath(id);
     const tmp = `${out}.part.mp4`;
@@ -752,7 +823,7 @@ export class ClipperApp {
         if (copy) {
           await cutCopy(source.path, clip.start_sec, clip.end_sec, tmp);
         } else {
-          await cutEncode(source.path, clip.start_sec, clip.end_sec, tmp);
+          await cutEncode(source.path, clip.start_sec, clip.end_sec, tmp, source.fps);
         }
         fs.renameSync(tmp, out);
       }
@@ -770,7 +841,7 @@ export class ClipperApp {
         .prepare(
           `UPDATE clips SET status = 'ready', error = NULL, file_path = ?, duration = ?,
            width = ?, height = ?, fps = ?, video_codec = ?, audio_codec = ?,
-           audio_rate = ?, audio_channels = ? WHERE id = ?`,
+           audio_rate = ?, audio_channels = ?, keyframe_gap = NULL WHERE id = ?`,
         )
         .run(
           out,
