@@ -61,6 +61,8 @@ export class ClipperApp {
   readonly stripsDir: string;
   readonly previewsDir: string;
   private filmstripJobs = new Set<string>();
+  /** In-flight cut job per clip id, so export can wait for just the clips it needs. */
+  private cutJobs = new Map<string, Promise<void>>();
   /** Frames the last finished build of a strip could not extract, keyed like filmstripJobs. */
   private filmstripFailures = new Map<string, { input: string; count: number; failed: Set<number> }>();
   private listThumbJobs = new Set<string>();
@@ -248,7 +250,12 @@ export class ClipperApp {
       return;
     }
     this.events.emitEvent({ type: "job", kind: "cut", clipId: id, status: "pending" });
-    void this.queue.enqueue(() => this.runCut(id));
+    const job = this.queue.enqueue(() => this.runCut(id));
+    this.cutJobs.set(id, job);
+    const settle = () => {
+      if (this.cutJobs.get(id) === job) this.cutJobs.delete(id);
+    };
+    void job.then(settle, settle);
   }
 
   private resumeBackgroundJobs(): void {
@@ -1000,7 +1007,6 @@ export class ClipperApp {
   async exportSequence(outputPath: string): Promise<string> {
     const jobId = randomUUID();
     this.events.emitEvent({ type: "export", jobId, status: "pending" });
-    await this.queue.waitIdle();
     const ids = this.listSequenceIds();
     if (ids.length === 0) {
       throw Object.assign(new Error("sequence is empty"), { statusCode: 400 });
@@ -1009,7 +1015,11 @@ export class ClipperApp {
     if (clips.some((c) => !c || c.status === "failed")) {
       throw Object.assign(new Error("sequence has failed clips"), { statusCode: 400 });
     }
-    await this.queue.waitIdle();
+    for (;;) {
+      const cuts = ids.flatMap((id) => this.cutJobs.get(id) ?? []);
+      if (cuts.length === 0) break;
+      await Promise.allSettled(cuts);
+    }
     const ready = ids.map((id) => this.getClip(id));
     const files = ready.map((c) => (c ? this.resolveClipFile(c) : null));
     if (ready.some((c) => !c || c.status !== "ready") || files.some((f) => !f)) {
